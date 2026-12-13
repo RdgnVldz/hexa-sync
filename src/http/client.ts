@@ -9,6 +9,20 @@ export class HttpError extends Error {
   }
 }
 
+/** Thrown when the API asks us to wait longer than we are willing to sleep inside a request. */
+export class RateLimitError extends HttpError {
+  constructor(
+    status: number,
+    body: string,
+    public readonly retryAfterMs: number,
+    public readonly retryAt: Date = new Date(Date.now() + retryAfterMs)
+  ) {
+    super(status, body, `Rate limited, retry after ${Math.ceil(retryAfterMs / 1000)}s`);
+    this.name = "RateLimitError";
+  }
+}
+
+
 export interface HttpResponse<T> {
   status: number;
   headers: Headers;
@@ -28,6 +42,8 @@ export interface HttpClientConfig {
   defaultHeaders?: Record<string, string>;
   /** Called before every attempt, for example to add an OAuth2 bearer token. */
   getAuthHeaders?: () => Promise<Record<string, string>>;
+  /** Called once on a 401, for example to drop a cached token. The request is then retried once. */
+  onUnauthorized?: () => void | Promise<void>;
   timeoutMs?: number;
   maxRetries?: number;
   baseDelayMs?: number;
@@ -89,6 +105,7 @@ export class HttpClient {
     const url = new URL(pathOrUrl, this.cfg.baseUrl).toString();
     const canRetryOnServerError = IDEMPOTENT.has(method) || opts.retryNonIdempotent === true;
 
+    let authRetried = false;
     for (let attempt = 0; ; attempt++) {
       const isLast = attempt >= this.cfg.maxRetries;
       let res: Response;
@@ -121,13 +138,24 @@ export class HttpClient {
       }
 
       const body = await res.text();
+      if (res.status === 401 && this.cfg.onUnauthorized && !authRetried) {
+        authRetried = true;
+        await this.cfg.onUnauthorized();
+        attempt--; // an auth refresh does not use up the retry budget
+        continue;
+      }
       const rateLimited =
         res.status === 429 ||
         (res.status === 403 && res.headers.get("x-ratelimit-remaining") === "0");
       const serverError = res.status >= 500 && res.status <= 599;
 
+      const hinted = getRetryDelayMs(res.headers);
+      if (rateLimited && hinted !== null && hinted > this.cfg.maxDelayMs) {
+        // Too long to sleep inside a request: let the caller save progress and come back later.
+        throw new RateLimitError(res.status, body, hinted);
+      }
+
       if (!isLast && (rateLimited || (serverError && canRetryOnServerError))) {
-        const hinted = getRetryDelayMs(res.headers);
         const delay = Math.min(hinted ?? this.backoff(attempt), this.cfg.maxDelayMs);
         await this.sleep(delay);
         continue;

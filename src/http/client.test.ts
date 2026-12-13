@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { HttpClient, HttpError, getRetryDelayMs } from "./client.js";
+import { HttpClient, HttpError, RateLimitError, getRetryDelayMs } from "./client.js";
 import { paginateLinkHeader, paginateOffset, parseNextLink } from "../pagination.js";
 
 const json = (body: unknown, init: ResponseInit = {}) =>
@@ -68,6 +68,19 @@ describe("HttpClient retries", () => {
     const res = await client.request<{ ok: boolean }>("/items");
     expect(res.data.ok).toBe(true);
     expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("HttpClient long rate limits", () => {
+  it("throws RateLimitError instead of sleeping when the wait is too long", async () => {
+    const { client, fetchImpl, sleep } = makeClient([
+      new Response("limit", { status: 429, headers: { "retry-after": "3600" } }),
+    ]);
+    const error = await client.request("/items").catch((e) => e);
+    expect(error).toBeInstanceOf(RateLimitError);
+    expect(error.retryAfterMs).toBe(3_600_000);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(sleep).not.toHaveBeenCalled();
   });
 });
 
