@@ -71,6 +71,46 @@ describe("HttpClient retries", () => {
   });
 });
 
+describe("HttpClient 401 handling", () => {
+  it("calls onUnauthorized once and retries with fresh credentials", async () => {
+    let token = "stale";
+    const onUnauthorized = vi.fn(() => {
+      token = "fresh";
+    });
+    const seen: string[] = [];
+    const responses = [new Response("expired", { status: 401 }), json({ ok: true })];
+    const fetchImpl = vi.fn(async (_url: string, init: RequestInit) => {
+      seen.push((init.headers as Record<string, string>).Authorization);
+      return responses.shift()!;
+    });
+    const client = new HttpClient({
+      baseUrl: "https://api.example.com",
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleep: async () => {},
+      getAuthHeaders: async () => ({ Authorization: `Bearer ${token}` }),
+      onUnauthorized,
+    });
+
+    const res = await client.request<{ ok: boolean }>("/items");
+    expect(res.data.ok).toBe(true);
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    expect(seen).toEqual(["Bearer stale", "Bearer fresh"]);
+  });
+
+  it("gives up if the second attempt is also 401", async () => {
+    const responses = [new Response("no", { status: 401 }), new Response("no", { status: 401 })];
+    const fetchImpl = vi.fn(async () => responses.shift()!);
+    const client = new HttpClient({
+      baseUrl: "https://api.example.com",
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleep: async () => {},
+      onUnauthorized: () => {},
+    });
+    await expect(client.request("/items")).rejects.toMatchObject({ status: 401 });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("getRetryDelayMs", () => {
   it("reads x-ratelimit-reset when remaining is 0", () => {
     const headers = new Headers({ "x-ratelimit-remaining": "0", "x-ratelimit-reset": "1010" });
